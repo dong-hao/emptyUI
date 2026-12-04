@@ -181,6 +181,40 @@ def _update_decimation_metadata(dec_level, ch_metadata) -> None:
     dec_level.write_metadata()
 
 
+def _level_signature(fc, level, rate):
+    """Inputs to the MTH5 channel writer and geometry serializer, except dates."""
+    import numpy as np
+    t = fc.time.values
+    geom = ("decimation_level", "factor", "sample_rate", "num_samples_window",
+            "overlap", "window_type", "prewhitening", "per_window_detrend_type")
+    return (level, rate, tuple((k, fc[k].dims, fc[k].shape, fc[k].dtype.str)
+                               for k in fc.data_vars),
+            tuple(fc.attrs.get(k) for k in geom), str(fc.attrs.get("units")),
+            fc.frequency.values.tobytes(), (t[1]-t[0])/np.timedelta64(1, "s"))
+
+
+def _write_matching_level(parent, level, template, fc):
+    """Reuse HDF5's finalized level layout for an identical new burst."""
+    from mt_metadata.processing.fourier_coefficients import FCChannel
+    dates = FCChannel().time_period
+    dates.start = fc.time.values[0]
+    dates.end = fc.time.values[-1]
+    name = str(level)
+    parent.copy(template, parent, name=name)
+    group = parent[name]
+    try:
+        for ch in fc.data_vars:
+            ds = group[ch]
+            arr = fc[ch].values
+            ds[...] = arr if arr.shape[0] == fc.sizes["time"] else arr.T
+        for obj in [group, *group.values()]:
+            obj.attrs.modify("time_period.start", dates.start.isoformat())
+            obj.attrs.modify("time_period.end", dates.end.isoformat())
+    except Exception:
+        del parent[name]
+        raise
+
+
 def persist_fc_level(
     ctx,
     fc,
@@ -229,6 +263,23 @@ def persist_fc_level(
         survey_obj = _ensure_survey(m, survey)
         station_obj = _ensure_station(survey_obj, station)
         fc_group = _ensure_fc_group(station_obj, run)
+        parent = fc_group.hdf5_group
+        cache = getattr(m, "_emptyui_fc_templates", None)
+        if cache is None:
+            cache = m._emptyui_fc_templates = {}
+        signature = (survey, station, _level_signature(fc, decimation_level, sample_rate))
+        fresh = str(decimation_level) not in parent
+        if not fresh:
+            # A caller may overwrite the very level used as a template.
+            target = parent[str(decimation_level)].name
+            for key, saved in list(cache.items()):
+                if not saved.id.valid or saved.name == target:
+                    del cache[key]
+        template = cache.get(signature)
+        if fresh and template is not None and template.id.valid:
+            _write_matching_level(parent, decimation_level, template, fc)
+            fc_group.update_metadata()
+            return path
         dec_level = _ensure_dec_level(fc_group, decimation_level)
         # the fast writer (docs/issues.md L24): identical file content to
         # mth5's from_xarray+update_metadata, minus the per-channel
@@ -243,6 +294,8 @@ def persist_fc_level(
         from .fc import write_fc_geometry
 
         write_fc_geometry(dec_level, dict(fc.attrs))
+        if fresh and len(cache) < 64 and set(dec_level.groups_list) == set(fc.data_vars):
+            cache.setdefault(signature, dec_level.hdf5_group)
     finally:
         if own:
             m.close_mth5()
