@@ -387,6 +387,24 @@ warning, L23 Calibrate per-member rebuild. L32 undo/redo is out of scope.
   **Verification:** pytest **643 passed**, `ruff check .` 0, `npm run build`
   clean, Playwright **31 passed**.
 
+  - [x] **H11 — Compute FC's zero-DC calibration branch zeroed the first
+  FC window at every frequency instead of the DC bin. FIXED (2026-12-03).**
+  `_processing.py:991` did `zi[:, 0] = nan` on a `(frequency, time)`
+  array, so a channel whose calibration response vanishes at DC (coil-H
+  linear-in-f extension, AC-coupled boxes) lost its first STFT window at
+  every decimation level; `Estimate TF` then dropped that row. The DC
+  bin was never blanked by the branch; the default first-difference
+  prewhitening masked the defect because it already makes DC NaN.
+  **Remedy:** `zi[0, :] = nan` (DC row), docstring/DESIGN §10.1 wording
+  "DC column" -> "DC bin".
+  **Tests:** `test_compute_fc_zero_dc_response_sets_nan` now runs without
+  prewhitening (so the NaN can only come from calibration), asserts the
+  DC row is NaN and every other bin/window survives; red on main at
+  `assert np.all(np.isnan(hy.values[0, :]))`, green with the fix.
+
+  **Verification:** pytest `emptyui-aurora` + `emptyui-mth5` 538 passed,
+  6 skipped; `ruff check .` 0.
+
 ---
 
 ## Medium — correctness risk, robustness, gate gaps
