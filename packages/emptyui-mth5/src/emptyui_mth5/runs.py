@@ -122,7 +122,7 @@ def _hdf5_id(group_obj) -> str:
     return str(group_obj.hdf5_group.attrs.get("id", ""))
 
 
-def resolve_filter_registry(survey_obj, data_vars) -> dict:
+def resolve_filter_registry(survey_obj, data_vars, cache=None) -> dict:
     """Resolve the response-chain filter objects once from the archive
     (history §24.12): the channel attrs carry filter *names*, the objects live in
     /Survey/Filters — a duck payload needs the objects for the FC-level
@@ -135,11 +135,15 @@ def resolve_filter_registry(survey_obj, data_vars) -> dict:
             except (TypeError, KeyError):
                 continue
     registry = {}
+    if cache is None:
+        cache = {}
     if filter_names:
         fg = survey_obj.filters_group
         for fn in sorted(filter_names):
             try:
-                registry[fn] = fg.to_filter_object(fn)
+                if fn not in cache:
+                    cache[fn] = fg.to_filter_object(fn)
+                registry[fn] = cache[fn]
             except Exception:  # noqa: BLE001
                 _log.warning(
                     "filter '%s' referenced by the archive channels "
@@ -277,7 +281,7 @@ def _wrap_runts(run_obj, station_obj, survey_obj, data_vars,
     return runts
 
 
-def _run_duck_payload(survey_obj, run_obj, lo=None, hi=None):
+def _run_duck_payload(survey_obj, run_obj, lo=None, hi=None, filter_cache=None):
     """One run as a duck payload (fast path), sliced to ``[lo, hi]`` when
     the run carries an absolute time axis."""
     import xarray as xr
@@ -288,7 +292,7 @@ def _run_duck_payload(survey_obj, run_obj, lo=None, hi=None):
         sample = next(iter(data_vars.values()))
         if sample.sizes.get("time", 0):
             _start = sample["time"].values[0]
-    filters = resolve_filter_registry(survey_obj, data_vars)
+    filters = resolve_filter_registry(survey_obj, data_vars, filter_cache)
     ds = xr.Dataset(data_vars)
     dl = _dipole_length_m(run_obj)
     if dl > 0:
@@ -654,23 +658,11 @@ class ExtractRun(Node):
         surv_id = survey_obj.hdf5_group.name.split("/")[-1]
         stat_id = station_obj.hdf5_group.name.split("/")[-1]
         members, extents = [], []
-        registry_cache: dict[tuple, dict] = {}
+        filter_cache = {}  # scoped to this survey and extraction
         for i, (rid, rs, re_, clo, chi) in enumerate(kept, 1):
             run_obj = _resolve_run(station_obj, rid)
-            payload = _run_duck_payload(survey_obj, run_obj, lo=clo, hi=chi)
-            # history §24.12: the response-chain filters are the same few objects
-            # across members of one survey — resolve each name-set once and
-            # assign it to EVERY member (docs/issues.md L23: the fresh per-member
-            # registry from _run_duck_payload used to survive on all but the
-            # first member of each name-set, so downstream saw 4784 distinct
-            # filter objects instead of a handful and the FC response cache
-            # never hit)
-            names = tuple(sorted(getattr(payload, "filters", {}) or {}))
-            if names:
-                if names not in registry_cache:
-                    registry_cache[names] = resolve_filter_registry(
-                        survey_obj, payload.dataset)
-                payload.filters = registry_cache[names]
+            payload = _run_duck_payload(survey_obj, run_obj, lo=clo, hi=chi,
+                                        filter_cache=filter_cache)
             members.append(payload)
             extents.append({
                 "survey": surv_id,
